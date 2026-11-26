@@ -36,7 +36,16 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL") || crate::switch::on("VICTORY_FPS"))
+}
+
+fn compact() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| !crate::switch::on("VICTORY_PANEL") && crate::switch::on("VICTORY_FPS"))
+}
+
+fn row_count() -> u32 {
+    if compact() { 3 } else { LINES }
 }
 
 /// Whether it is shown now.
@@ -108,8 +117,13 @@ const fn glyph(c: u8) -> [u8; 7] {
 }
 
 /// The box's size in pixels, a dot being `scale` of them each way.
+const fn size_for(scale: u32, rows: u32) -> (u32, u32) {
+    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (rows * CELL.1 + 2 * RIM) * scale)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 const fn size(scale: u32) -> (u32, u32) {
-    ((COLUMNS * CELL.0 + 2 * RIM) * scale, (LINES * CELL.1 + 2 * RIM) * scale)
+    size_for(scale, LINES)
 }
 
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
@@ -147,8 +161,8 @@ fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
 }
 
 /// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
+fn painted_rows(lines: &[String], rows: u32, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    let (width, height) = size_for(scale, rows);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
@@ -167,6 +181,11 @@ fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> V
     out
 }
 
+#[cfg(test)]
+fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    painted_rows(lines, LINES, scale, colours, pitch)
+}
+
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
 /// line (right behind a look of ours).
 #[derive(Clone, Copy, Default)]
@@ -177,8 +196,11 @@ const COUNTERS: usize = 11;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let record_ns = crate::copystat::peek(crate::copystat::C::RecordNs);
+        #[cfg(not(feature = "diagnostics"))]
+        let record_ns = 0;
         Counters([
             super::worked(),
             get(&CARD_CLOCK_US[0]),
@@ -189,7 +211,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            record_ns,
             crate::draw::drawn(),
         ])
     }
@@ -205,13 +227,39 @@ impl Counters {
     }
 }
 
+fn process_memory() -> (u64, u64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::copystat::process_memory()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    }
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (working, private) = crate::copystat::process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
+    if compact() {
+        return vec![
+            format!("FPS {:.1}  FRAME {ms:.1} MS  GPU {:.1} MS", 1e3 / ms.max(0.001), ms - idle),
+            format!("DRAWS {:.0}  RAM {:.1} GB  MEM {:.1} GB", c[10], gb(private), gb(working)),
+            format!("VRAM {:.1}/{:.1} GB  GTT {:.1} GB", gb(used), gb(budget), gb(shared)),
+        ];
+    }
     vec![
         format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", 1e3 / ms.max(0.001)),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
@@ -242,8 +290,8 @@ struct Buffers {
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, rows: u32) -> Option<Buffers> {
+        let (width, height) = size_for(scale, rows);
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -273,7 +321,7 @@ impl Buffers {
 
     fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+        let picture = painted_rows(lines, row_count(), self.scale, colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -363,12 +411,14 @@ impl Panel {
         }
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
+        let rows = row_count();
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, format, scale);
+            self.buffers = Buffers::new(host, format, scale, rows);
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
@@ -376,7 +426,7 @@ impl Panel {
         if std::mem::take(&mut self.changed) {
             buffers.write(&self.lines);
         }
-        let (w, h) = size(scale);
+        let (w, h) = size_for(scale, rows);
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {

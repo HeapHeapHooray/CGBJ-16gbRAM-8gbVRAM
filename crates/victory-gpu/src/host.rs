@@ -61,6 +61,13 @@ pub(crate) struct Host {
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Shared 64 KiB zero-filled buffer used to back null CBVs, null raw buffer
+    /// SRVs, and unset root views so RADV/vkd3d-proton never reads GPU VA 0x0.
+    zero_buf: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Shared 64 KiB zero-filled UAV-capable buffer used to back null buffer UAVs
+    /// (including missing pages in `memory.rs` and unset root UAVs) so RADV SMEM
+    /// scalar loads never GPUVM-fault at `0x00000000..0x0000FFFF`.
+    zero_uav_buf: OnceLock<Option<(ID3D12Resource, u64)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -362,9 +369,16 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
 /// scratch chunks.
+pub(crate) fn low_ram() -> bool {
+    crate::residency::low_ram()
+}
+
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_KEEP_FREED") {
+        Some(v) => v != "0",
+        None => !low_ram(),
+    })
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
@@ -446,6 +460,7 @@ fn sweep() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
+    crate::pipeline::make::check_workers();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
@@ -984,11 +999,66 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            zero_buf: OnceLock::new(),
+            zero_uav_buf: OnceLock::new(),
         })
     }
 }
 
 impl Host {
+    /// A live 64 KiB zero-filled read-only GPU buffer (and its GPU VA) used
+    /// instead of GPU VA `0x0` for null CBVs, null raw buffer SRVs, and unset
+    /// root views so AMD RADV `SQC (data)` scalar loads never GPUVM-fault at 0.
+    fn zero_backing(&self) -> Option<&(ID3D12Resource, u64)> {
+        self.zero_buf
+            .get_or_init(|| {
+                const SIZE: u64 = 65_536;
+                let (buffer, data) = self.upload_buffer(SIZE)?;
+                // SAFETY: `data` is a mapped 64 KiB upload buffer we own.
+                unsafe { std::ptr::write_bytes(data, 0, SIZE as usize) };
+                name(&buffer, || "victory zero-filled null view backing".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Some((buffer, gpu))
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn zero_buffer(&self) -> Option<&ID3D12Resource> {
+        self.zero_backing().map(|(buf, _)| buf)
+    }
+
+    pub(crate) fn zero_gpu(&self) -> u64 {
+        self.zero_backing().map_or(0, |&(_, gpu)| gpu)
+    }
+
+    /// A live 64 KiB zero-filled UAV-capable GPU buffer (and its GPU VA) used
+    /// instead of GPU VA `0x0` for null buffer UAVs (`null_raw_uav_at`,
+    /// `null_for(View::Unordered)`, unset `SLOT_FAULTS`) so AMD RADV `SQC (data)`
+    /// loads from missing memory-by-address pages never fault at `0x0..0xFFFF`.
+    fn zero_uav_backing(&self) -> Option<&(ID3D12Resource, u64)> {
+        self.zero_uav_buf
+            .get_or_init(|| {
+                const SIZE: u64 = 65_536;
+                let (buffer, data) = self.shared_buffer(SIZE)?;
+                // SAFETY: `data` is a mapped 64 KiB write-back UAV buffer we own.
+                unsafe { std::ptr::write_bytes(data, 0, SIZE as usize) };
+                name(&buffer, || "victory zero-filled null uav backing".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Some((buffer, gpu))
+            })
+            .as_ref()
+    }
+
+    pub(crate) fn zero_uav_buffer(&self) -> Option<&ID3D12Resource> {
+        self.zero_uav_backing().map(|(buf, _)| buf)
+    }
+
+    pub(crate) fn zero_uav_gpu(&self) -> u64 {
+        self.zero_uav_backing().map_or(0, |&(_, gpu)| gpu)
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1920,6 +1990,25 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+fn scratch_pool_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_SCRATCH_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb << 20;
+        }
+        if low_ram() {
+            16 << 20
+        } else if keep_freed() && !crate::residency::limited_host_ram() {
+            SPARE_KEPT
+        } else {
+            SPARE_MOST
+        }
+    })
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
@@ -1930,13 +2019,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = scratch_pool_limit();
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -3682,7 +3767,6 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 mod send;
@@ -6133,19 +6217,31 @@ impl Host {
                             NodeMask: 0,
                         })
                         .ok()?;
+                    let zero = self.zero_buffer();
                     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
                         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                            Buffer: D3D12_BUFFER_SRV::default(),
+                            Buffer: D3D12_BUFFER_SRV {
+                                NumElements: if zero.is_some() { 16_384 } else { 0 },
+                                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                ..Default::default()
+                            },
                         },
                     };
-                    self.device.CreateShaderResourceView(
-                        None,
-                        Some(&desc),
-                        heap.GetCPUDescriptorHandleForHeapStart(),
-                    );
+                    match zero {
+                        Some(buf) => self.device.CreateShaderResourceView(
+                            buf,
+                            Some(&desc),
+                            heap.GetCPUDescriptorHandleForHeapStart(),
+                        ),
+                        None => self.device.CreateShaderResourceView(
+                            None::<&ID3D12Resource>,
+                            Some(&desc),
+                            heap.GetCPUDescriptorHandleForHeapStart(),
+                        ),
+                    }
                     Some(heap)
                 }
             })
@@ -8653,7 +8749,6 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
 
@@ -8685,7 +8780,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -9209,7 +9303,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -9258,7 +9351,6 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
@@ -9313,7 +9405,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
         }

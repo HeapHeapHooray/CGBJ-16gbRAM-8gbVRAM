@@ -23,6 +23,24 @@ pub fn init(default_level: &str) {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level));
+    if let Some(path) = std::env::var_os("VICTORY_LOG_FILE").filter(|p| !p.is_empty())
+        && let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    {
+        let _ = tracing_subscriber::registry()
+            .with(CAP)
+            .with(filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_target(true)
+                    .with_writer(std::sync::Mutex::new(file)),
+            )
+            .try_init();
+        return;
+    }
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)

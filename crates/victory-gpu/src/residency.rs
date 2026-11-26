@@ -50,7 +50,15 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        // Under tight RAM (8-12 GiB hosts or VICTORY_LOW_RAM=1), also respect
+        // physical free memory so a large Linux swap file does not hide RAM
+        // exhaustion and trigger heavy swap thrashing.
+        let avail = if low_ram() {
+            status.ullAvailPhys.min(status.ullAvailPageFile)
+        } else {
+            status.ullAvailPageFile
+        };
+        AVAILABLE_COMMIT.store(avail, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -90,9 +98,19 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+/// Tight 8-12 GiB host RAM mode: explicitly enabled via `VICTORY_LOW_RAM=1` or
+/// automatically when total physical RAM is <= 12 GiB (unless `VICTORY_LOW_RAM=0`).
+pub(crate) fn low_ram() -> bool {
+    static LOW: OnceLock<bool> = OnceLock::new();
+    *LOW.get_or_init(|| match std::env::var_os("VICTORY_LOW_RAM") {
+        Some(v) => v != "0",
+        None => memory_status().is_some_and(|s| s.ullTotalPhys <= 12 * GIB),
+    })
+}
+
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| low_ram() || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -151,6 +169,8 @@ pub(crate) fn critical_commit() -> bool {
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
     if critical {
         bytes.min(16 << 20)
+    } else if low_ram() && staging >= 256 * MIB {
+        bytes.min(32 << 20)
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {

@@ -1181,8 +1181,15 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
 
 /// Packed [`victory_shader::emit::SLOT_STRIDES`] word for `view`.
 fn view_stride_word(view: &View) -> u32 {
+    use victory_shader::emit::VIEW_BUFFER;
+    if matches!(view, View::Constant(..)) {
+        return VIEW_BUFFER;
+    }
     let (stride, kind) = view_stride_and_kind(view);
-    stride.unwrap_or(0) | kind
+    match stride {
+        Some(bytes) => bytes | kind | VIEW_BUFFER,
+        None => 0,
+    }
 }
 
 #[cfg(test)]
@@ -1534,7 +1541,11 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        // When raw twins do not fit (`raw == 0`), reserve the two slots right
+        // before the texture null clamp slot (`null`) for live zero-backed
+        // buffer SRV/CBV (`null - 1`) and buffer UAV (`null - 2`) fallbacks.
+        let usable = if !sampler && raw == 0 && null >= 3 { null - 2 } else { null };
+        let extra = if sampler { 0 } else { dynamic_slots(count, usable) };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -1545,13 +1556,13 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
+            let fitted = if count + extra <= usable {
                 count
             } else {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
                 tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
-                null - extra
+                usable - extra
             };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
@@ -1686,6 +1697,14 @@ impl HostHeap {
                     host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
                 }
+            }
+            // Dedicated live zero-backed buffer fallbacks at `total - 2` (SRV/CBV)
+            // and `total - 3` (UAV) when raw twins are unavailable (`self.raw == 0`).
+            if !self.sampler && self.raw == 0 && total >= 3 {
+                null_buffer_view(self.cpu(total - 2));
+                self.write_stride(total - 2, victory_shader::emit::VIEW_BUFFER);
+                self.null_raw_uav_at(total - 3);
+                self.write_stride(total - 3, victory_shader::emit::VIEW_BUFFER);
             }
         }
         Ok(())
@@ -2543,13 +2562,13 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        self.write_stride(index, 0);
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => null_for(&view, self.at(index)),
             None => null_view(self.at(index)),
         }
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 0);
         self.keep(index, None);
     }
 
@@ -2746,7 +2765,11 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
+        // Clear immediately when leaving a buffer/CBV slot so concurrent GPU
+        // readers never see `VIEW_BUFFER` on a texture or null slot; for
+        // buffers/CBVs, clear `VIEW_BUFFER` here and let `mirror` publish it
+        // after `self.put(index)` writes the live descriptor.
+        self.write_stride(index, stride.map_or(0, |b| b | kind));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2832,7 +2855,7 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let kept = make_twinned(&view, views.slot(at), (twin && twins).then(|| views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -2873,9 +2896,9 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
+            self.write_stride(index, 0);
             null_view(self.at(index));
             self.put(index);
-            self.write_stride(index, 0);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -2962,7 +2985,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_stride(index, 1 | victory_shader::emit::VIEW_BUFFER);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -2974,6 +2997,58 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, None);
+    }
+
+    /// Makes slot `index` a constant buffer view backed by live 64 KiB zero
+    /// memory so RADV SQC scalar loads never fault at GPU VA `0x0`.
+    pub(crate) fn null_cbv_at(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let gpu = host.zero_gpu();
+        let desc = if gpu != 0 {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: 65_536,
+            }
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+        };
+        // SAFETY: a slot of our heap; backed by live 64 KiB zero memory when available.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, None);
+    }
+
+    /// For a title heap slot with no mirrored view (`made == 0`), replaces an
+    /// all-zero null texture descriptor with a live zero-backed CBV or buffer
+    /// view when the shader's `UsedResource` declares a CBV or 4-dword buffer.
+    pub(crate) fn ensure_null_for_use(
+        &self,
+        index: u32,
+        kind: victory_shader::ResourceType,
+        dwords: u8,
+    ) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        let is_cbv = kind == victory_shader::ResourceType::Cbv;
+        let is_buf_srv = kind == victory_shader::ResourceType::Srv && dwords == 4;
+        let is_buf_uav = kind == victory_shader::ResourceType::Uav && dwords == 4;
+        if !is_cbv && !is_buf_srv && !is_buf_uav {
+            return;
+        }
+        let _held = self.made.lock(index);
+        if self.made.get(index) != Some(0) {
+            return;
+        }
+        if is_cbv {
+            self.null_cbv_at(index);
+        } else if is_buf_uav {
+            self.null_raw_uav_at(index);
+        } else {
+            self.null_raw_at(index);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3007,7 +3082,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
-        self.write_stride(index, 1);
+        self.write_stride(index, 1 | victory_shader::emit::VIEW_BUFFER);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3015,25 +3090,35 @@ impl HostHeap {
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         let Some(host) = host() else { return };
+        let zero = host.zero_uav_buffer();
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 1,
+                    NumElements: if zero.is_some() { 16_384 } else { 1 },
                     Flags: D3D12_BUFFER_UAV_FLAG_RAW,
                     ..Default::default()
                 },
             },
         };
-        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        // SAFETY: a slot of our heap; backed by live 64 KiB zero memory when available
+        // so RADV SQC scalar loads from missing memory-by-address pages never fault at 0x0..0xFFFF.
         unsafe {
-            host.device.CreateUnorderedAccessView(
-                None::<&ID3D12Resource>,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.at(index),
-            )
+            match zero {
+                Some(buf) => host.device.CreateUnorderedAccessView(
+                    buf,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                ),
+                None => host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    self.at(index),
+                ),
+            }
         };
         self.put(index);
         self.clear_twin(index);
@@ -3063,9 +3148,14 @@ impl HostHeap {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
+        let (gpu, size) = if gpu == 0 {
+            (host.zero_gpu(), 65_536)
+        } else {
+            (gpu, constant_bytes(size))
+        };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
-            SizeInBytes: constant_bytes(size),
+            SizeInBytes: size,
         };
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
@@ -3095,7 +3185,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
         self.twin_made(index, twin.is_some());
-        self.write_stride(index, 0);
+        self.write_stride(index, victory_shader::emit::VIEW_BUFFER);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep(index, holds.then(|| buffer.clone()));
@@ -3325,6 +3415,15 @@ impl HostHeap {
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
+            }
+            if !self.sampler {
+                let word = view_stride_word(&view);
+                if word != 0 {
+                    // Publish `VIEW_BUFFER` (and element stride) only after
+                    // the live descriptor (or live zero-backed null buffer/CBV)
+                    // has been written to slot `index`.
+                    self.write_stride(index, word);
+                }
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
@@ -4715,29 +4814,52 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
         }
         View::Constant(..) => {
-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
-            // SAFETY: a slot of our heap; a zero location makes a null view.
+            let gpu = host.zero_gpu();
+            let desc = if gpu != 0 {
+                D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: 65_536,
+                }
+            } else {
+                D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+            };
+            // SAFETY: a slot of our heap; backed by live zero memory when available
+            // so RADV SQC scalar loads never fault at GPU VA 0x0.
             return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
         _ => return null_view(at),
     };
+    let zero_uav = if buffer { host.zero_uav_buffer() } else { None };
     let desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: if zero_uav.is_some() { 16_384 } else { 0 },
+                    ..Default::default()
+                },
+            },
         }
     } else {
         null_uav_desc(dimension)
     };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    // SAFETY: a slot of our heap; backed by live zero UAV memory for buffers when available.
     unsafe {
-        host.device.CreateUnorderedAccessView(
-            None::<&ID3D12Resource>,
-            None::<&ID3D12Resource>,
-            Some(&desc),
-            at,
-        )
+        match zero_uav {
+            Some(buf) => host.device.CreateUnorderedAccessView(
+                buf,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            ),
+            None => host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            ),
+        }
     };
 }
 
@@ -4785,22 +4907,26 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// buffers).
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
+    let zero = host.zero_buffer();
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Buffer: D3D12_BUFFER_SRV {
-                NumElements: 1,
+                NumElements: if zero.is_some() { 16_384 } else { 1 },
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 ..Default::default()
             },
         },
     };
-    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    // SAFETY: a slot of our heap; backed by live 64 KiB zero memory when available
+    // so RADV SQC scalar loads never fault at GPU VA 0x0.
     unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+        match zero {
+            Some(buf) => host.device.CreateShaderResourceView(buf, Some(&desc), at),
+            None => host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at),
+        }
     };
 }
 
@@ -5019,7 +5145,7 @@ mod tests {
     /// strides; float, normalized, raw and structured ones are not.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        use victory_shader::emit::{VIEW_BUFFER, VIEW_INTEGER, VIEW_SIGNED};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
         assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
@@ -5707,7 +5833,7 @@ mod tests {
 
     #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
-        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        use victory_shader::emit::{VIEW_BUFFER, VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
@@ -5735,20 +5861,20 @@ mod tests {
         };
 
         let s0 = heap.dynamic(4).unwrap();
-        // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
+        // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER + VIEW_BUFFER
         let u16x4 = placed_typed(true, 12, 64);
         heap.make_at(s0, &u16x4);
-        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER | VIEW_BUFFER);
 
-        // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
+        // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED | VIEW_BUFFER
         let s16 = placed_typed(false, 59, 64);
         heap.make_at(s0 + 1, &s16);
-        assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
+        assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED | VIEW_BUFFER);
 
-        // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
+        // R16G16B16A16_FLOAT (10): 8 bytes + VIEW_BUFFER, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
         heap.make_at(s0 + 2, &f16x4);
-        assert_eq!(read_stride(s0 + 2), 8);
+        assert_eq!(read_stride(s0 + 2), 8 | VIEW_BUFFER);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
         heap.make_null(s0);
@@ -5763,11 +5889,11 @@ mod tests {
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
         assert!(heap.make_listed(0x1234, rec, s0).is_some());
-        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0), 8 | VIEW_INTEGER | VIEW_BUFFER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
-        assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER | VIEW_BUFFER);
     }
 }
 
@@ -5937,5 +6063,51 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+
+    #[test]
+    fn null_buffer_and_cbv_descriptors_use_live_zero_backing() {
+        let Some(host) = host() else { return };
+        let Some(heap) = HostHeap::new(false, 16) else { return };
+        let read_words = |at: D3D12_CPU_DESCRIPTOR_HANDLE| -> [u32; 8] {
+            let mut bytes = [0u8; 32];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut bytes));
+            std::array::from_fn(|i| {
+                u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
+            })
+        };
+        let nonzero = |w: [u32; 8]| w.iter().any(|&v| v != 0);
+
+        // Live zero-backed CBV, buffer SRV, buffer UAV, and fallback view heap.
+        heap.null_cbv_at(0);
+        heap.null_raw_at(1);
+        heap.null_raw_uav_at(2);
+        assert!(nonzero(read_words(heap.cpu(0))), "null_cbv_at must not be all-zero");
+        assert!(nonzero(read_words(heap.cpu(1))), "null_raw_at must not be all-zero");
+        assert!(nonzero(read_words(heap.cpu(2))), "null_raw_uav_at must not be all-zero");
+
+        // Direct-table ensure_null_for_use patches unwritten CBV and 4-dword buffer slots,
+        // while leaving 8-dword texture slots untouched.
+        heap.ensure_null_for_use(3, victory_shader::ResourceType::Cbv, 4);
+        heap.ensure_null_for_use(4, victory_shader::ResourceType::Srv, 4);
+        heap.ensure_null_for_use(5, victory_shader::ResourceType::Uav, 4);
+        heap.ensure_null_for_use(6, victory_shader::ResourceType::Srv, 8);
+        assert!(nonzero(read_words(heap.cpu(3))), "CBV slot must get live zero backing");
+        assert!(nonzero(read_words(heap.cpu(4))), "4-dword SRV slot must get live zero backing");
+        assert!(nonzero(read_words(heap.cpu(5))), "4-dword UAV slot must get live zero backing");
+        assert_eq!(read_words(heap.cpu(6)), read_words(heap.cpu(7)), "8-dword texture slot stays null_view");
+
+        // Fallback view heap slot 0 must also use live zero backing.
+        let fb = host.fallback_view_heap().expect("fallback view heap");
+        // SAFETY: inspecting slot 0 of our live fallback heap.
+        let fb_at = unsafe { fb.GetCPUDescriptorHandleForHeapStart() };
+        assert!(nonzero(read_words(fb_at)), "fallback_view_heap must not be all-zero");
+        assert_ne!(host.zero_gpu(), 0);
+        assert_ne!(host.zero_uav_gpu(), 0);
+        let limit = victory_shader::emit::view_heap_limit();
+        if heap.raw == 0 && limit >= 3 {
+            assert!(nonzero(read_words(heap.cpu(limit - 1))), "reserved buffer SRV/CBV fallback slot must be live");
+            assert!(nonzero(read_words(heap.cpu(limit - 2))), "reserved buffer UAV fallback slot must be live");
+        }
     }
 }

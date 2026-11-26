@@ -30,7 +30,13 @@ pub const SLOT_STRIDES: u8 = 255;
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+/// In a [`SLOT_STRIDES`] dword: slot holds a valid buffer SRV, buffer UAV, or
+/// CBV descriptor (not a texture or an all-zero null view). Used on AMD RDNA
+/// hosts whose view heaps cannot hold raw twins (`raw_views() == 0`) to
+/// redirect stray buffer/CBV loads away from texture/null descriptors so
+/// `SQC (data)` never GPUVM-faults at `0x0 + offset`.
+pub const VIEW_BUFFER: u32 = 1 << 29;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)

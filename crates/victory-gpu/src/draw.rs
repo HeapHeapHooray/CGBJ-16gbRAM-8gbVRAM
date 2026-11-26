@@ -1713,6 +1713,20 @@ impl State {
                     }
                 }
             }
+            let bind_zero_root = |param: u32, srv: bool| {
+                let Some(z) = crate::host::host().map(|h| h.zero_gpu()).filter(|&g| g != 0) else {
+                    return;
+                };
+                // SAFETY: an open list; `zero_gpu` points at a live 64 KiB zero buffer.
+                unsafe {
+                    match (compute, srv) {
+                        (false, false) => l.SetGraphicsRootConstantBufferView(param, z),
+                        (false, true) => l.SetGraphicsRootShaderResourceView(param, z),
+                        (true, false) => l.SetComputeRootConstantBufferView(param, z),
+                        (true, true) => l.SetComputeRootShaderResourceView(param, z),
+                    }
+                }
+            };
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -1727,6 +1741,8 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, m.directory);
                                 }
                             }
+                        } else {
+                            bind_zero_root(param, true);
                         }
                         continue;
                     }
@@ -1743,7 +1759,10 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader picks buffers from a view heap that is not set"),
+                            None => {
+                                once!("a shader picks buffers from a view heap that is not set");
+                                return false;
+                            }
                         }
                         continue;
                     }
@@ -1761,7 +1780,10 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader inspects table view kinds without a view heap set"),
+                            None => {
+                                once!("a shader inspects table view kinds without a view heap set");
+                                return false;
+                            }
                         }
                         continue;
                     }
@@ -1770,8 +1792,12 @@ impl State {
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
+                        if tabled {
+                            if !self.root_srv_table(list, None, param, compute, false) {
+                                return false;
+                            }
+                        } else {
+                            bind_zero_root(param, srv);
                         }
                         continue;
                     };
@@ -1788,16 +1814,21 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = root_view(list, address, srv) else {
+                        bind_zero_root(param, srv);
                         continue;
                     };
                     if biased {
-                        gpu -= u64::from(self.host_word(
+                        gpu = gpu.saturating_sub(u64::from(self.host_word(
                             compute,
                             victory_shader::emit::USER_VIEW_BIAS,
                             slot,
                             0,
                             None,
-                        ));
+                        )));
+                    }
+                    if gpu == 0 {
+                        bind_zero_root(param, srv);
+                        continue;
                     }
                     // SAFETY: an open list; the address is in live memory.
                     unsafe {
@@ -1813,14 +1844,18 @@ impl State {
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
+                    let gpu = memory
+                        .as_ref()
+                        .map(|m| m.faults)
+                        .or_else(|| crate::host::host().map(|h| h.zero_uav_gpu()).filter(|&g| g != 0));
+                    if let Some(gpu) = gpu {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
                         unsafe {
                             if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
                             } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
                             }
                         }
                     }
@@ -2525,7 +2560,9 @@ impl State {
             Some(mb) => mb << 20,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                if crate::residency::limited_host_ram() {
+                if crate::host::low_ram() {
+                    base.min(64 << 20)
+                } else if crate::residency::limited_host_ram() {
                     base.min(128 << 20)
                 } else {
                     base
@@ -3611,6 +3648,11 @@ impl State {
             } else {
                 host.slot_tabled(index);
             }
+        } else {
+            // An unwritten/erased title slot in a direct table would otherwise
+            // hold an all-zero null texture descriptor; give CBVs and 4-dword
+            // buffers live zero-backed descriptors so RADV SQC never faults at 0x0.
+            host.ensure_null_for_use(index, u.kind, u.dwords);
         }
     }
 
@@ -3839,7 +3881,7 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.null_cbv_at(index);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -3869,7 +3911,16 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        match used {
+                            Some(u) if u.kind == ResourceType::Cbv => host.null_cbv_at(index),
+                            Some(u) if u.kind == ResourceType::Srv && u.dwords == 4 => {
+                                host.null_raw_at(index);
+                            }
+                            Some(u) if u.kind == ResourceType::Uav && u.dwords == 4 => {
+                                host.null_raw_uav_at(index);
+                            }
+                            _ => host.make_null(index),
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }

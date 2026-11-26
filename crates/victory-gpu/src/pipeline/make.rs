@@ -36,6 +36,8 @@ pub(crate) struct Pending {
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
+    /// Timestamp (ms) when a worker began compiling this pipeline (0: not started or done).
+    started_ms: AtomicU64,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -81,7 +83,27 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    if is_skipped_compile(shaders) {
+        return Some("skipped shader (VICTORY_SKIP_PIPELINES)");
+    }
     None
+}
+
+/// Shader hashes listed in `VICTORY_SKIP_PIPELINES` are skipped before invoking
+/// the host driver (in both release and diagnostics builds) so shaders known to
+/// hang indefinitely inside RADV/ACO never occupy worker threads.
+fn is_skipped_compile(shaders: &[Arc<Shader>]) -> bool {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    let hashes = HASHES.get_or_init(|| {
+        std::env::var("VICTORY_SKIP_PIPELINES")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    });
+    !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash))
 }
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
@@ -127,6 +149,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
+            started_ms: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -139,8 +162,10 @@ impl Pending {
 
     fn make(&self) {
         self.made.get_or_init(|| {
+            self.started_ms.store(crate::host::now_ms().max(1), Ordering::Relaxed);
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            self.started_ms.store(0, Ordering::Relaxed);
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
@@ -274,6 +299,10 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    let started = p.started_ms.load(Ordering::Relaxed);
+    if started != 0 && crate::host::now_ms().saturating_sub(started) >= 15_000 {
+        return;
+    }
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -453,10 +482,114 @@ fn start(p: &Arc<Pending>, priority: u8) {
         // alone: it would leave the pipeline to nobody.)
         AVAILABLE.notify_all();
     }
+    drop(queue);
+    maybe_replace_stuck_workers();
 }
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
+
+static WORKER_STARTED_MS: Mutex<Vec<Arc<AtomicU64>>> = Mutex::new(Vec::new());
+static TARGET_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static EXTRA_SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn spawn_worker(name: String, screens_only: bool, busy_since: Option<Arc<AtomicU64>>) -> bool {
+    let spawned = std::thread::Builder::new().name(name).spawn(move || {
+        // Below the title's own threads (loading, recording),
+        // and the streaming one, which is below normal itself
+        // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
+        let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            let _ = SetThreadPriority(GetCurrentThread(), priority);
+        }
+        loop {
+            let p = next(screens_only);
+            if let Some(since) = &busy_since {
+                since.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+            }
+            p.make();
+            if let Some(since) = &busy_since {
+                since.store(0, Ordering::Relaxed);
+            }
+            if p.was_slow.load(Ordering::Relaxed) {
+                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                queue.slow_now -= 1;
+                AVAILABLE.notify_all();
+            }
+            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                drained();
+            } else {
+                super::library::save(false);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+        false
+    } else {
+        true
+    }
+}
+
+pub(crate) fn check_workers() {
+    maybe_replace_stuck_workers();
+}
+
+/// If driver shader compilation hangs general pipeline workers for >15 s while
+/// other pipelines are waiting, spawn replacement workers so remaining 3D
+/// pipelines keep compiling.
+fn maybe_replace_stuck_workers() {
+    const STUCK_MS: u64 = 15_000;
+    const MAX_EXTRA: usize = 12;
+    if WAITING.load(Ordering::Relaxed) == 0 || EXTRA_SPAWNED.load(Ordering::Relaxed) >= MAX_EXTRA {
+        return;
+    }
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_CHECK_MS.load(Ordering::Relaxed);
+    if now < last + 1_000
+        || LAST_CHECK_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let target = TARGET_WORKERS.load(Ordering::Relaxed);
+    if target == 0 {
+        return;
+    }
+    let mut slots = WORKER_STARTED_MS.lock().unwrap_or_else(|e| e.into_inner());
+    let healthy = slots
+        .iter()
+        .filter(|s| {
+            let started = s.load(Ordering::Relaxed);
+            started == 0 || now.saturating_sub(started) < STUCK_MS
+        })
+        .count();
+    let need = target.saturating_sub(healthy);
+    for _ in 0..need {
+        let extra = EXTRA_SPAWNED.load(Ordering::Relaxed);
+        if extra >= MAX_EXTRA {
+            break;
+        }
+        let slot = Arc::new(AtomicU64::new(0));
+        if spawn_worker(format!("victory-pipelines-extra-{extra}"), false, Some(slot.clone())) {
+            EXTRA_SPAWNED.fetch_add(1, Ordering::Relaxed);
+            slots.push(slot);
+            tracing::warn!(
+                healthy,
+                target,
+                waiting = WAITING.load(Ordering::Relaxed),
+                extra = extra + 1,
+                "pipeline worker stuck >15s in driver compile; spawned replacement worker"
+            );
+            AVAILABLE.notify_all();
+        }
+    }
+}
 
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -488,48 +621,29 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
+        let asked = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let workers = match asked {
+            Some(n) => worker_count_for(Some(n), 2, false),
+            None if crate::host::low_ram() => 4,
+            None => worker_count_for(
+                None,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+                crate::residency::limited_host_ram(),
+            ),
+        };
         tracing::info!(workers, "pipeline workers");
+        TARGET_WORKERS.store(workers, Ordering::Relaxed);
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let mut slots = WORKER_STARTED_MS.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..workers + screens {
             let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
+            let busy = (!screens_only).then(|| Arc::new(AtomicU64::new(0)));
+            if spawn_worker(format!("victory-pipelines-{i}"), screens_only, busy.clone()) {
+                if let Some(slot) = busy {
+                    slots.push(slot);
+                }
                 running = true;
             }
         }

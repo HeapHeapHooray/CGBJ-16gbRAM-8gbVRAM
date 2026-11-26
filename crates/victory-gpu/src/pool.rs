@@ -54,6 +54,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
+        } else if let Some(asked) = staging_kept_env() {
+            asked
+        } else if crate::host::low_ram() {
+            0
         } else if pressure {
             1
         } else {
@@ -61,6 +65,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+fn staging_kept_env() -> Option<usize> {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_POOL_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -98,7 +111,10 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        let default = if crate::host::low_ram() { 2 } else { 12 };
+        std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how

@@ -7303,10 +7303,73 @@ impl<'a> Lower<'a> {
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
-        // Raw and constant buffers (DXIL resource kinds 11 and 13).
+        // Typed, raw, structured, and constant buffers (DXIL resource kinds 10..=13).
+        const TYPED: u32 = 10;
         const RAW: u32 = 11;
+        const STRUCTURED: u32 = 12;
         const CONSTANT: u32 = 13;
         let first = super::shader::raw_views();
+        let kind = props.0 & 0xFF;
+        if first == 0 {
+            // On AMD RDNA hosts whose shader-visible view heap is capped below
+            // `2 * RAW_TWINS` (e.g. vkd3d-proton's 1,000,000-slot limit), raw twins
+            // are unavailable. Reading a texture descriptor or an all-zero null
+            // slot as a buffer/CBV triggers an `SQC (data)` GPUVM fault at 0x0+off.
+            // Check `VIEW_BUFFER` in the host's strides table and redirect non-buffer
+            // slots to the dedicated live zero-backed buffer SRV (`limit - 1`) or
+            // buffer UAV (`limit - 2`) reserved at the top of the heap.
+            let limit = super::shader::view_heap_limit();
+            if limit >= 3
+                && host_rdna() != 0
+                && !sampler
+                && matches!(kind, TYPED | RAW | STRUCTURED | CONSTANT)
+            {
+                let any_heap = src.leaves().iter().any(|leaf| {
+                    let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                        return false;
+                    };
+                    self.scalar
+                        .get(load)
+                        .and_then(|a| self.x.native.layout.get(a.param))
+                        .is_some_and(|p| p.root == RootType::ResourceHeap)
+                });
+                let srv_slot = if any_heap {
+                    super::shader::SLOT_STRIDES
+                } else {
+                    super::shader::SLOT_TABLE_STRIDES
+                };
+                let c = self.cur;
+                let i32t = self.s.t.i32;
+                let last = self.s.m.i32(limit.min(super::shader::SLOT_STRIDES_COUNT - 1));
+                let clamped = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+                self.s.m.tag(clamped, Tag::Clamp);
+                let two = self.s.m.i32(2);
+                let byte = self.s.m.bin(c, Bin::Shl, clamped, two);
+                let h = self.s.root_srv_handle(srv_slot);
+                let iu = self.s.m.undef(i32t);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(4);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                let f = self.s.m.extract(c, r, 0);
+                let word = self.as_int(f);
+                let bit = self.s.m.i32(super::shader::VIEW_BUFFER);
+                let masked = self.s.m.bin(c, Bin::And, word, bit);
+                let zero = self.s.m.i32(0);
+                let is_buf = self.s.m.cmp(c, pred::NE, masked, zero);
+                let fallback = if props.0 & 0x1000 != 0 { limit - 2 } else { limit - 1 };
+                let fallback = self.s.m.i32(fallback);
+                let safe = self.s.m.select(c, is_buf, clamped, fallback);
+                return (safe, true);
+            }
+            return (index, false);
+        }
         let picked = |leaf: &&Source| {
             let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
                 return false;
@@ -7315,10 +7378,10 @@ impl<'a> Lower<'a> {
                 .get(load)
                 .and_then(|a| self.x.native.layout.get(a.param))
                 .is_some_and(|p| {
-                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && props.0 & 0xFF == RAW)
+                    p.root == RootType::ResourceHeap || (p.root == RootType::Table && kind == RAW)
                 })
         };
-        if first == 0 || sampler || !matches!(props.0 & 0xFF, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
+        if sampler || !matches!(kind, RAW | CONSTANT) || !src.leaves().iter().all(picked) {
             return (index, false);
         }
         let c = self.cur;

@@ -315,9 +315,13 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
-        // Not view memory known by its bits: the kernel would refuse the
-        // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        // Not view memory known by its bits or placeholder ranges: the kernel
+        // would refuse the asking (and, asked together with others, theirs).
+        .filter(|r| {
+            r.0 < r.1
+                && !published(r.0, r.1)
+                && !PLACEHOLDERS.any(r.0 / PAGE, r.1.div_ceil(PAGE))
+        })
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -555,6 +559,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        if PLACEHOLDERS.any(first, last) {
+            continue;
+        }
         if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
@@ -683,8 +690,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse.)
-    let refused = guarded && light() && PROTECTED.any(first, last);
+    // (View memory read-only by our hand, or placeholder reservations: the kernel would refuse.)
+    let refused = guarded && ((light() && PROTECTED.any(first, last)) || PLACEHOLDERS.any(first, last));
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -1070,10 +1077,30 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// Blocks reserved as placeholders by the runtime (`xmem`): placeholders cannot
+/// be write-watched (and Wine's `NtQueryVirtualMemory(MemoryRegionInformationEx)`
+/// does not report `PLACEHOLDER_RESERVATION`), so recording them here both
+/// avoids failing `GetWriteWatch` calls and lets [`known_holes`] recognize
+/// placeholder holes on Wine as well as Windows.
+static PLACEHOLDERS: Bits = Bits::new();
+
+/// The runtime reserved a placeholder at `[at, at + len)`.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        PLACEHOLDERS.set(block);
+    }
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    if PLACEHOLDERS.any(block, block + 1) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -1118,11 +1145,20 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len == 0 || !known_holes() {
+    if len == 0 {
+        return;
+    }
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if PLACEHOLDERS.any(range.start, range.end) {
+        for block in range.clone() {
+            PLACEHOLDERS.clear(block);
+        }
+    }
+    if !known_holes() {
         return;
     }
     let mut g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(range).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -2474,8 +2510,21 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
-    let mut g = guards();
     let first = at / BLOCK;
+    if len != 0 {
+        let end = at.saturating_add(len).div_ceil(BLOCK);
+        if PLACEHOLDERS.any(first, end) {
+            for block in first..end {
+                PLACEHOLDERS.clear(block);
+            }
+        }
+    } else if PLACEHOLDERS.any(first, first + 1) {
+        let end = allocation_end(at, at).div_ceil(BLOCK);
+        for block in first..end {
+            PLACEHOLDERS.clear(block);
+        }
+    }
+    let mut g = guards();
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
