@@ -1,128 +1,117 @@
-# VIctory on an RX 7900 XTX
+# cool_fox (Low-Spec Fork)
 
-## Run the codec_d Windows build
+A fork of **CGBJ** ([codec-d/cool_fox](https://github.com/codec-d/cool_fox)), built on [VIctory](https://github.com/Marvisak/VIctory) and [VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), aimed at running the title at **~5 FPS on 8 GB VRAM and 16 GB RAM** (with first-class Linux / Proton / RADV support alongside Windows).
 
-Download and extract the Windows x64 ZIP from the [private releases](https://github.com/codec-d/cool_fox/releases/latest). Open PowerShell in the extracted folder and point the launcher at your own complete Xbox dump.
+**This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
+
+## Target Hardware & Requirements
+
+- **Target:** ~5 FPS playable/testable baseline on **8 GB VRAM + 16 GB RAM** using the **Xbox Series S** profile (`7.6 GiB` title memory) and low-RAM residency budgets.
+- **CPU:** x86-64 with AVX2.
+- **GPU:** Direct3D 12 GPU with Shader Model 6.6 and mesh shaders (or Vulkan equivalent via `vkd3d-proton` on Linux, tested on AMD RDNA 3 / RADV).
+- **OS:** Linux (with GE-Proton / `vkd3d-proton`) or Windows 10/11 x64.
+- **Game files:** Your own complete Xbox dump (`game_scarlett_master.exe` and data files).
+
+## What This Fork Adds
+
+On top of CGBJ's `pareto-residency` Windows fork (two-plane compose, fallback heaps, residency guard, Wave32 lowering, async/thin submission, and 32 GB RAM residency budgets):
+
+- **Low-RAM mode (`VICTORY_LOW_RAM=1`)**: Auto-enabled on hosts with `<= 12 GiB` RAM (and enabled by default in the Linux launcher). Lowers pool, staging, snapshot, send-pool, and DirectStorage budgets, drops oversized one-off snapshot buffers immediately, wires `xmem` placeholder ranges into `watch::PLACEHOLDERS`, and tracks physical RAM alongside commit so swap does not mask memory pressure.
+- **AMD RDNA 3 / Linux (`vkd3d-proton` + RADV) stability**:
+  - Fixes SQC (data) GPUVM page faults at `0x0+offset` by backing null CBVs, null raw buffer SRVs/UAVs, the fallback view heap, and unset root views with live 64 KiB zero-filled GPU buffers.
+  - Adds a `VIEW_BUFFER` guard in `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` and reserves live zero-backed buffer SRV/CBV and UAV fallback slots when raw twins do not fit inside `vkd3d-proton`'s 1,000,000-descriptor heap cap.
+  - Enables `VKD3D_CONFIG=descriptor_heap,descriptor_heap_robustness`.
+  - Adds pre-compile pipeline skipping (`VICTORY_SKIP_PIPELINES`) and a hung-worker watchdog in both `release` and `diag` builds.
+- **In-window performance HUD (`VICTORY_FPS=1`)**: Compact release-build FPS / RAM / VRAM / GTT overlay toggled anytime with **F3** (`VICTORY_FPS=0` to start hidden, `VICTORY_PANEL=1` for the full 9-line panel), plus `VICTORY_LOG_FILE` file logging.
+- **Linux & TTY launchers**:
+  - [`scripts/play-linux.sh`](scripts/play-linux.sh): GE-Proton + `vkd3d-proton` launcher tuned for 8 GB VRAM and tight system RAM.
+  - [`scripts/play-tty.sh`](scripts/play-tty.sh): Minimal Linux TTY launcher (using `cage` or bare Xorg via `xinit`, ~35 MB RAM / ~40 MB VRAM overhead) to free desktop compositor RAM/VRAM before launching.
+
+## Building from Source
+
+### Linux (cross-compiling `victory.exe` for Proton)
+
+Install the pinned Rust toolchain (`rust-toolchain.toml`), `cargo-xwin`, and LLVM/lld, then build:
+
+```bash
+cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p victory
+```
+
+For diagnostics/capture support, substitute `--profile diag --features diagnostics`.
+
+### Windows (native MSVC)
+
+Install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then build:
+
+```powershell
+cargo build --release --locked -p victory
+```
+
+## Running on Linux (GE-Proton / `vkd3d-proton`)
+
+Use [`scripts/play-linux.sh`](scripts/play-linux.sh) and pass the path to your dump's `game_scarlett_master.exe` on the first run (the path is saved under `~/cool-fox-runtime/game-path.txt` for subsequent runs):
+
+```bash
+# Pre-translate shaders and warm pipelines ahead of time (optional, recommended)
+./scripts/play-linux.sh /path/to/game_scarlett_master.exe --shaders
+./scripts/play-linux.sh --warm
+
+# Launch modes (default is --safe, Series S profile, VICTORY_LOW_RAM=1)
+./scripts/play-linux.sh /path/to/game_scarlett_master.exe --safe        # Synchronous safe baseline (1080p)
+./scripts/play-linux.sh --fast                                          # 1080p with thin/async/relay speedups
+./scripts/play-linux.sh --ultra-fast                                    # 720p, 1 GB VRAM card buffers, 12-thread fan-out
+```
+
+Key options: `--rt` (ray-traced indirect lighting, slower / higher VRAM), `--series-s` (default) / `--series-x`, `--build diag`, `--victory [args..]`. Set `PROTON_DIR=/path/to/GE-Proton` if auto-detection does not find Proton.
+
+### Minimal TTY Mode (Freeing Desktop RAM/VRAM)
+
+On 16 GB RAM / 8 GB VRAM Linux desktops, a full desktop environment can consume several GB of RAM and VRAM. Log out of your desktop session, switch to a text console (`Ctrl+Alt+F3`), log in, and run:
+
+```bash
+./scripts/play-tty.sh --ultra-fast
+```
+
+This launches the game in a bare Xorg (or `cage`) session with ~35 MB RAM and ~40 MB VRAM overhead, closing the temporary session automatically when the game exits.
+
+## Running on Windows
+
+Point [`Play-VIctory.cmd`](Play-VIctory.cmd) at your dump directory:
 
 ```powershell
 $env:VICTORY_GAME_DIR = 'D:\Games\MyDump'
 .\Play-VIctory.cmd pareto-residency
 ```
 
-The launcher selects Series S and the RTX-tested residency settings. It builds its shader cache locally under `%LOCALAPPDATA%\VIctory\cache-pareto`. Set `VICTORY_CACHE_DIR` to reuse an existing cache outside the checkout. Windows x64, an AVX2 CPU, and a Direct3D 12 GPU with shader model 6.6 and mesh shader support are required.
+The launcher selects the Series S profile with pareto-residency settings and stores its shader cache under `%LOCALAPPDATA%\VIctory\cache-pareto` (override with `VICTORY_CACHE_DIR`). On 16 GB RAM machines, you can also set `$env:VICTORY_LOW_RAM = '1'` to tighten host memory budgets.
 
-To build from this checkout, install the pinned Rust toolchain and the MSVC C++ build tools with a Windows SDK, then run `cargo build --release --locked -p victory`. The same launcher finds `target\release\victory.exe`. The sections below describe the upstream AMD fork and its separate launcher.
+For the upstream `VIctory-7900XTX` diagnostic workflow (`scripts\play.ps1`, `victory shaders`, `victory warm --used`), see [docs/README-fxceless.md](docs/README-fxceless.md), [docs/findings.md](docs/findings.md), and [docs/replay.md](docs/replay.md). Every `VICTORY_...` switch is documented in code where it is read.
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
-This one is about **speed on AMD RDNA 3**: the world at 30 frames a second on
-one PC, without giving up the picture. It is not there yet.
+## Upstream Architecture Highlights
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+Inherited from CGBJ, `VIctory-7900XTX`, and upstream forks (see [docs/findings.md](docs/findings.md)):
 
-## Where it stands (2026-11-25)
-
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, 1440p, the Series X profile.
-
-| | |
-|---|---|
-| Menus, videos, loading screens | 30 fps |
-| Prologue, indoors | 50-75 ms a frame (13-20 fps) |
-| First mission with the boat | 46-53 ms (19-22 fps) |
-| Street chase with many cars and people | 100-165 ms (6-10 fps), single frames far longer |
-| Outdoors on foot, the camp | 60-90 ms |
-| Flying | 42-57 ms |
-| Longest session so far | 41 minutes, no crash |
-| Memory | 40-46 GB of private memory: **64 GB of RAM recommended** |
-
-It started at 280 ms a frame in the same scenes two days earlier.
-
-What is known to be wrong:
-
-- Trees, plants and far buildings flicker outdoors in some places.
-- Rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run with a new driver or a new build stutters while the driver makes
-  pipelines (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
-
-```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
-```
-
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
-
-Before the first run, ahead of time (both can be stopped and go on later):
-
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
-
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
-
-## What is different here
-
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
-
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
+- **Thin command lists & multi-threaded translation** (`VICTORY_THIN`): list calls are recorded cheaply on title threads and translated across worker threads.
+- **Async submission & parallel preparation** (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`): refreshes, AVX2 comparisons, descriptor records, and readbacks are spread across threads.
+- **Changed-dword GPU readback** (`VICTORY_RELAY`, `VICTORY_LAND`) and **on-GPU buffer fills** (`VICTORY_CARD_STEPS`).
+- **Dedicated copy-queue texture uploads** with residency guards and deferred uploads under memory pressure.
+- **Two-plane composition & Series S support**, texture readback, and per-pass frame record/replay ([docs/replay.md](docs/replay.md)).
 
 ## Credits
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+This repository builds on the work of many contributors; full git history is preserved:
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
+- **CGBJ / [codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: the `pareto-residency` fork this repository is forked from (Series S two-plane fixes, residency guards, fallback heaps, Wave32 lowering, 32 GB RAM residency budgets, and portable launcher).
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**: AMD RDNA 3 performance work, thin/async submission, relay/land readback, and frame replay.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors: the loader, runtime services, Direct3D 12 back end, and shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and its PR contributors.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes, cube gradients, sparse textures.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: ambient light, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: page-view guards (with Spexivus, joroyt, and tightfall) and Joshua Odom's reads into title memory.
+- **Geckomacabre** and **cxy0072019-sketch**: texture read-back.
+- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only): referenced upstream for behavior; no XCL code is included.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file not covered is noted in [docs/asset-policy.md](docs/asset-policy.md).
