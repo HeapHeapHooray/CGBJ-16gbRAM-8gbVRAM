@@ -1125,7 +1125,12 @@ fn own_bits_on() -> bool {
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna() | (u32::from(is_host_rdna()) << 31),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1140,6 +1145,11 @@ pub fn set_host_rdna(on: bool) {
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD RDNA hardware, independent of `VICTORY_RDNA_FLOAT`.
+pub(super) fn is_host_rdna() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -7320,7 +7330,7 @@ impl<'a> Lower<'a> {
             // buffer UAV (`limit - 2`) reserved at the top of the heap.
             let limit = super::shader::view_heap_limit();
             if limit >= 3
-                && host_rdna() != 0
+                && is_host_rdna()
                 && !sampler
                 && matches!(kind, TYPED | RAW | STRUCTURED | CONSTANT)
             {

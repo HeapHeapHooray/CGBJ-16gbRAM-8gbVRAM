@@ -1470,6 +1470,7 @@ pub(crate) fn probe_view_limit() {
         tracing::info!(
             views,
             raw_twins = twins,
+            view_buffer_guard = !twins && views >= 4,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
